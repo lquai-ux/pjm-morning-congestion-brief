@@ -14,7 +14,8 @@ From these it writes a **one-page Morning Congestion Brief** (PDF, HTML and Word
 You need Python 3.10 or newer. The repo bundles real PJM data for 6 Oct to 10 Dec 2026, so the first run needs no key.
 
 ```bash
-cd pjm-congestion-brief
+git clone https://github.com/lquai-ux/pjm-morning-congestion-brief.git
+cd pjm-morning-congestion-brief
 python3 -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
