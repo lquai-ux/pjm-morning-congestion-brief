@@ -13,11 +13,12 @@ Options:
     python pjm_morning_congestion_brief.py --date 2026-12-15     # brief for a specific operating day
     python pjm_morning_congestion_brief.py --days 45             # longer look-back (default 30)
     python pjm_morning_congestion_brief.py --csv-dir data/manual # use CSVs exported by hand from Data Miner 2
+    python pjm_morning_congestion_brief.py --sample              # bundled real data, no key needed
     python pjm_morning_congestion_brief.py --demo                # synthetic data, to test the layout offline
 
-Data access: set PJM_API_KEY (a free PJM Data Miner 2 API subscription key from
-https://apiportal.pjm.com) in your environment or in a .env file next to this
-script. See README.md.
+Data access: prices come from the GridStatus API (https://www.gridstatus.io).
+Put your key in the .env file next to this script as GRIDSTATUS_API_KEY=...
+(open .env in VS Code, paste, save). See README.md.
 """
 
 from __future__ import annotations
@@ -69,15 +70,16 @@ GOLD = "BD8D40"
 FONT = "Times New Roman"
 
 # ============================================================
-#  CONSTANTS  (PJM Data Miner 2 API)
+#  CONSTANTS  (GridStatus API: https://docs.gridstatus.io)
 # ============================================================
-API_BASE  = "https://api.pjm.com/api/v1"
-FEED_DA   = "da_hrl_lmps"                 # day-ahead hourly LMPs
-FEED_RT   = "rt_hrl_lmps"                 # real-time hourly LMPs (settlement-verified, lags a few days)
-FEED_RT5  = "rt_unverified_fivemin_lmps"  # real-time 5-minute, unverified: fills the last few days
-FEED_PNODE = "pnode"
-MIN_SECONDS_BETWEEN_CALLS = float(os.getenv("PJM_MIN_INTERVAL", "10"))  # non-members: 6 calls / minute
+API_BASE  = os.getenv("GRIDSTATUS_API_BASE", "https://api.gridstatus.io/v1")
+FEED_DA   = "pjm_lmp_day_ahead_hourly"   # PJM day-ahead hourly LMPs
+FEED_RT   = "pjm_lmp_real_time_hourly"   # PJM real-time hourly LMPs (settlement-verified, lags a few days)
+FEED_RT5  = "pjm_lmp_real_time_5_min"    # PJM real-time 5-minute LMPs: fills the last few days
+# GridStatus Basic plan: 1 request/second, 30/minute. 2.1 s between calls stays under both.
+MIN_SECONDS_BETWEEN_CALLS = float(os.getenv("GRIDSTATUS_MIN_INTERVAL", "2.1"))
 ROWS_PER_PAGE = 50000
+GS_COLUMNS = "interval_start_utc,location_id,location,lmp,energy,congestion,loss"
 
 _last_call = [0.0]
 
@@ -87,20 +89,23 @@ QA: dict = {}
 
 def reset_qa() -> None:
     QA.clear()
-    QA.update({"superseded_rows": 0, "duplicate_rows": 0, "notes": []})
+    QA.update({"superseded_rows": 0, "duplicate_rows": 0, "notes": [], "rt_trimmed": []})
 
 
 reset_qa()
 
 
 # ============================================================
-#  AUTH  (same Ocp-Apim-Subscription-Key header as the ERCOT API; no token step)
+#  AUTH  (GridStatus: one API key, sent as the x-api-key header)
 # ============================================================
+PLACEHOLDER_KEYS = {"", "your_gridstatus_api_key", "paste_your_key_here"}
+
+
 def load_dotenv(path: Path = HERE / ".env") -> None:
     """Tiny .env reader so you don't need python-dotenv."""
     if not path.exists():
         return
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -108,16 +113,35 @@ def load_dotenv(path: Path = HERE / ".env") -> None:
         os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
+def save_key_to_env(key: str, path: Path = HERE / ".env") -> None:
+    """Write GRIDSTATUS_API_KEY into .env next to this script, replacing any old value."""
+    lines = path.read_text(encoding="utf-8-sig").splitlines() if path.exists() else []
+    lines = [l for l in lines if not l.strip().startswith("GRIDSTATUS_API_KEY=")]
+    lines.append(f"GRIDSTATUS_API_KEY={key}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        path.chmod(0o600)   # readable only by you
+    except OSError:
+        pass
+
+
 def get_api_key() -> str:
-    key = os.getenv("PJM_API_KEY", "").strip()
-    if not key:
+    key = os.getenv("GRIDSTATUS_API_KEY", "").strip()
+    if key in PLACEHOLDER_KEYS and sys.stdin.isatty():
+        # First run: ask once, then remember it in .env so later runs (and the scheduler) just work.
+        print("\nNo GridStatus API key saved yet. Find it at https://www.gridstatus.io (Settings > API).")
+        key = input("Paste your GridStatus API key and press Enter: ").strip().strip('"').strip("'")
+        if key and key not in PLACEHOLDER_KEYS:
+            save_key_to_env(key)
+            os.environ["GRIDSTATUS_API_KEY"] = key
+            print(f"Saved. You won't be asked again (key stored in {HERE / '.env'}).\n")
+    if key in PLACEHOLDER_KEYS:
         sys.exit(
-            "\nERROR: no PJM API key found.\n"
-            "  1. Register (free) at https://apiportal.pjm.com and subscribe to the Data Miner 2 API.\n"
-            "  2. Put the key in a file called .env next to this script:   PJM_API_KEY=your_key_here\n"
-            "  Or, without a key: export the feeds by hand from https://dataminer2.pjm.com and run\n"
-            "     python pjm_morning_congestion_brief.py --csv-dir data/manual\n"
-            "  Or test the layout offline:   python pjm_morning_congestion_brief.py --demo\n"
+            "\nERROR: no GridStatus API key found.\n"
+            "  1. Sign in at https://www.gridstatus.io and copy your API key (Settings > API).\n"
+            "  2. In VS Code, open the file .env in this folder and paste it after GRIDSTATUS_API_KEY=\n"
+            "     (no .env yet? copy .env.example to .env first). Save the file and run again.\n"
+            "  Or, without a key: python pjm_morning_congestion_brief.py --sample\n"
         )
     return key
 
@@ -129,50 +153,79 @@ class ApiError(Exception):
     pass
 
 
-def pjm_get(feed: str, params: dict, key: str) -> list[dict]:
-    """GET a Data Miner 2 feed, following pages and respecting the rate limit."""
-    rows, start = [], 1
+def gs_get(dataset: str, params: dict, key: str) -> list[dict]:
+    """Query a GridStatus dataset, following cursor pages, retrying, and respecting the rate limit."""
+    rows: list[dict] = []
+    cursor = ""
     while True:
-        wait = MIN_SECONDS_BETWEEN_CALLS - (time.time() - _last_call[0])
-        if wait > 0:
-            time.sleep(wait)
-        p = dict(params, rowCount=ROWS_PER_PAGE, startRow=start)
+        p = dict(params, page_size=ROWS_PER_PAGE, cursor=cursor, return_format="json", json_schema="array-of-objects")
         for attempt in range(5):
+            wait = MIN_SECONDS_BETWEEN_CALLS - (time.time() - _last_call[0])
+            if wait > 0:
+                time.sleep(wait)
             try:
-                resp = requests.get(f"{API_BASE}/{feed}", params=p, timeout=120,
-                                    headers={"Ocp-Apim-Subscription-Key": key, "Accept": "application/json"})
+                resp = requests.get(f"{API_BASE}/datasets/{dataset}/query", params=p, timeout=120,
+                                    headers={"x-api-key": key, "Accept": "application/json"})
             except (requests.ConnectionError, requests.Timeout):
+                _last_call[0] = time.time()
                 if attempt == 4:
                     raise
-                time.sleep(15 * (attempt + 1))
+                time.sleep(5 * (attempt + 1))
                 continue
             _last_call[0] = time.time()
             if (resp.status_code == 429 or resp.status_code >= 500) and attempt < 4:
-                time.sleep(15 * (attempt + 1))   # rate-limited or PJM-side error: back off and retry
+                time.sleep(5 * (attempt + 1))   # rate-limited or server-side error: back off and retry
                 continue
             break
         if resp.status_code in (401, 403):
-            raise ApiError(f"HTTP {resp.status_code}: PJM rejected the API key (expired or wrong). Check PJM_API_KEY in .env")
+            raise ApiError(f"HTTP {resp.status_code}: GridStatus rejected the API key (wrong, expired, or this dataset "
+                           f"is not on your plan). Check GRIDSTATUS_API_KEY in .env")
+        if resp.status_code == 429:
+            raise ApiError("HTTP 429: GridStatus rate limit or monthly row quota reached")
         resp.raise_for_status()
-        content = resp.content
-        if content[:2] == b"\x1f\x8b":          # PJM sometimes sends gzip without a Content-Encoding header
-            content = gzip.decompress(content)
-        body = json.loads(content)
-        items = body.get("items", [])
-        rows.extend(items)
-        total = body.get("totalRows", len(rows))
-        if not items or len(rows) >= total:
+        body = resp.json()
+        data = body.get("data", [])
+        if data and isinstance(data[0], list):           # array-of-arrays fallback
+            cols = [c["name"] if isinstance(c, dict) else c for c in body.get("meta", {}).get("columns", [])] or GS_COLUMNS.split(",")
+            data = [dict(zip(cols, r)) for r in data]
+        rows.extend(data)
+        meta = body.get("meta") or {}
+        cursor = meta.get("cursor")
+        if not data or not meta.get("hasNextPage") or not cursor:
             return rows
-        start += ROWS_PER_PAGE
 
 
-def ept_range(d0: date, d1: date) -> str:
-    """Data Miner date filter, e.g. '11/13/2026 00:00to12/14/2026 23:59'."""
-    return f"{d0:%m/%d/%Y} 00:00to{d1:%m/%d/%Y} 23:59"
+def utc_range(d0: date, d1: date) -> tuple[str, str]:
+    """Eastern operating days d0..d1 (inclusive) as a UTC [start, end) pair. Correct on 23- and 25-hour days."""
+    a = pd.Timestamp(d0, tz="America/New_York").tz_convert("UTC")
+    b = pd.Timestamp(d1 + timedelta(days=1), tz="America/New_York").tz_convert("UTC")
+    return a.isoformat(), b.isoformat()
+
+
+def _to_dataminer(rows: list[dict], market: str) -> list[dict]:
+    """GridStatus column names -> the Data Miner names the rest of the pipeline (and the CSV exports) use."""
+    sfx = "da" if market == "DA" else "rt"
+    return [{
+        "datetime_beginning_utc": r.get("interval_start_utc"),
+        "pnode_id": r.get("location_id"),
+        "pnode_name": r.get("location"),
+        f"total_lmp_{sfx}": r.get("lmp"),
+        f"system_energy_price_{sfx}": r.get("energy"),
+        f"congestion_price_{sfx}": r.get("congestion"),
+        f"marginal_loss_price_{sfx}": r.get("loss"),
+    } for r in rows if r.get("location_id") is not None]
+
+
+def gs_lmps(dataset: str, node_ids: list[int], d0: date, d1: date, key: str, market: str) -> list[dict]:
+    start, end = utc_range(d0, d1)
+    params = {"start_time": start, "end_time": end, "columns": GS_COLUMNS,
+              "filter_column": "location_id", "filter_operator": "in",
+              "filter_value": ",".join(str(int(n)) for n in node_ids)}
+    return _to_dataminer(gs_get(dataset, params, key), market)
 
 
 def resolve_plant_node(key: str, force_search: bool = False) -> dict:
-    """Find the plant's pnode id once, then cache it in data/nodes.json."""
+    """Use the configured pnode id, or find it by name once and cache it in data/nodes.json."""
     if PLANT_PNODE_ID and not force_search:
         name = "TERRA 34.5 KV WILKSNSP" if str(PLANT_PNODE_ID) == "2156111889" else f"pnode {PLANT_PNODE_ID}"
         return {"pnode_id": int(PLANT_PNODE_ID), "pnode_name": name, "proxy": False}
@@ -181,30 +234,32 @@ def resolve_plant_node(key: str, force_search: bool = False) -> dict:
         if cached.get("search") == PLANT_NAME_SEARCH:
             return cached["plant"]
 
-    print(f"  Searching PJM pnode list for '{PLANT_NAME_SEARCH}' ...")
-    nodes = pd.DataFrame(pjm_get(FEED_PNODE, {"fields": "pnode_id,pnode_name,pnode_type,pnode_subtype,zone,termination_date"}, key))
-    nodes["pnode_name"] = nodes["pnode_name"].astype(str)
-    live = nodes[pd.to_datetime(nodes.get("termination_date"), errors="coerce").fillna(pd.Timestamp("2200-01-01")) > pd.Timestamp.now()]
-    hits = live[live["pnode_name"].str.upper().str.contains(PLANT_NAME_SEARCH.upper(), regex=False)]
-    if PLANT_ZONE and "zone" in hits:
-        in_zone = hits[hits["zone"].astype(str).str.upper() == PLANT_ZONE.upper()]
-        hits = in_zone if len(in_zone) else hits
-    gens = hits[hits.get("pnode_subtype", pd.Series(dtype=str)).astype(str).str.upper().str.contains("GEN")] if len(hits) else hits
-    hits = gens if len(gens) else hits
+    # GridStatus has no node-list endpoint for PJM, so read every node's price for one recent day-ahead hour
+    # (about 12,000 rows, only on this rare path) and search the names.
+    print(f"  Searching PJM node names for '{PLANT_NAME_SEARCH}' ...")
+    probe = date.today() - timedelta(days=1)
+    a = pd.Timestamp(probe, tz="America/New_York").tz_convert("UTC") + pd.Timedelta(hours=12)
+    nodes = pd.DataFrame(gs_get(FEED_DA, {"start_time": a.isoformat(), "end_time": (a + pd.Timedelta(hours=1)).isoformat(),
+                                          "columns": "location_id,location,location_short_name,location_type"}, key))
+    if nodes.empty:
+        sys.exit("Could not read the PJM node list from GridStatus. Set PLANT_PNODE_ID in .env.")
+    nodes = nodes.drop_duplicates("location_id")
+    names = (nodes["location"].astype(str) + " " + nodes.get("location_short_name", pd.Series("", index=nodes.index)).astype(str)).str.upper()
+    hits = nodes[names.str.contains(PLANT_NAME_SEARCH.upper(), regex=False)]
 
     if len(hits):
         if len(hits) > 1:
             print("  More than one match; using the first. Set PLANT_PNODE_ID in .env to choose:")
             print(hits.to_string(index=False))
         row = hits.iloc[0]
-        plant = {"pnode_id": int(row["pnode_id"]), "pnode_name": row["pnode_name"], "proxy": False}
+        plant = {"pnode_id": int(row["location_id"]), "pnode_name": str(row["location"]), "proxy": False}
     else:
-        proxy = live[live["pnode_name"].str.upper() == PROXY_NAME]
+        proxy = nodes[nodes["location"].astype(str).str.upper() == PROXY_NAME]
         if proxy.empty:
-            sys.exit(f"Could not find '{PLANT_NAME_SEARCH}' or '{PROXY_NAME}' in the pnode list. Set PLANT_PNODE_ID in .env.")
+            sys.exit(f"Could not find '{PLANT_NAME_SEARCH}' or '{PROXY_NAME}' in the node list. Set PLANT_PNODE_ID in .env.")
         row = proxy.iloc[0]
-        print(f"  WARNING: no pnode matches '{PLANT_NAME_SEARCH}'. Using {PROXY_NAME} as a proxy for the plant.")
-        plant = {"pnode_id": int(row["pnode_id"]), "pnode_name": row["pnode_name"], "proxy": True}
+        print(f"  WARNING: no node matches '{PLANT_NAME_SEARCH}'. Using {PROXY_NAME} as a proxy for the plant.")
+        plant = {"pnode_id": int(row["location_id"]), "pnode_name": str(row["location"]), "proxy": True}
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     NODE_CACHE.write_text(json.dumps({"search": PLANT_NAME_SEARCH, "plant": plant}, indent=2))
@@ -212,7 +267,7 @@ def resolve_plant_node(key: str, force_search: bool = False) -> dict:
 
 
 def _tidy(rows: list[dict], market: str) -> pd.DataFrame:
-    """Data Miner rows -> one tidy frame: ts (hour beginning, EPT), pnode_id, market, lmp, energy, cong, loss."""
+    """Price rows -> one tidy frame: ts (hour beginning, EPT), pnode_id, market, lmp, energy, cong, loss."""
     if not rows:
         return pd.DataFrame(columns=["ts", "pnode_id", "market", "lmp", "energy", "cong", "loss"])
     df = pd.DataFrame(rows)
@@ -244,30 +299,58 @@ def _tidy(rows: list[dict], market: str) -> pd.DataFrame:
     return out
 
 
+def today_ept() -> date:
+    """Today on PJM's clock (Eastern), whatever time zone this computer is in."""
+    return pd.Timestamp.now(tz="America/New_York").date()
+
+
+def trim_incomplete_rt(df: pd.DataFrame, node_ids: list[int]) -> tuple[pd.DataFrame, list[date]]:
+    """Drop trailing RT days that are not complete for every node, so RT always ends on a full day."""
+    dropped: list[date] = []
+    rt = df["market"] == "RT"
+    while rt.any():
+        days = df.loc[rt, "ts"].dt.date
+        last = days.max()
+        on_last = df[rt & (df["ts"].dt.date == last)]
+        full = all(int((on_last["pnode_id"] == n).sum()) >= expected_hours(last) for n in node_ids)
+        if full:
+            break
+        dropped.append(last)
+        df = df[~(rt & (df["ts"].dt.date == last))]
+        rt = df["market"] == "RT"
+    return df, dropped
+
+
 def fetch_lmps(key: str, node_ids: list[int], d0: date, d1: date) -> pd.DataFrame:
+    """DA and RT hourly LMPs for the given nodes from GridStatus.
+
+    RT stops at the last full day: never today (only a few hours have happened), and not yesterday either
+    if its last hours have not been published yet. The last days of verified RT are filled from 5-minute data.
+    """
     frames = []
-    fields_da = "datetime_beginning_utc,pnode_id,total_lmp_da,system_energy_price_da,congestion_price_da,marginal_loss_price_da,row_is_current,version_nbr"
-    fields_rt = "datetime_beginning_utc,pnode_id,total_lmp_rt,system_energy_price_rt,congestion_price_rt,marginal_loss_price_rt"
-    for nid in node_ids:
-        print(f"  DA hourly LMPs  pnode {nid} ...")
-        frames.append(_tidy(pjm_get(FEED_DA, {"pnode_id": nid, "datetime_beginning_ept": ept_range(d0, d1), "fields": fields_da}, key), "DA"))
-        print(f"  RT hourly LMPs  pnode {nid} ...")
-        rt = _tidy(pjm_get(FEED_RT, {"pnode_id": nid, "datetime_beginning_ept": ept_range(d0, d1), "fields": fields_rt}, key), "RT")
-        frames.append(rt)
-        # Verified RT hourly lags by a few days; fill the gap with unverified 5-minute data.
-        last_rt = rt["ts"].max().date() if len(rt) else d0 - timedelta(days=1)
-        gap_start = last_rt + timedelta(days=1)
-        today = date.today()
-        if gap_start <= today:
-            print(f"  RT 5-min (unverified) pnode {nid} {gap_start}..{today} ...")
-            try:
-                rows = pjm_get(FEED_RT5, {"pnode_id": nid, "datetime_beginning_ept": ept_range(gap_start, today), "fields": fields_rt}, key)
-                frames.append(_tidy(rows, "RT").assign(unverified=True))
-            except requests.HTTPError as e:
-                print(f"    (skipped: {e})")
+    ids = ", ".join(map(str, node_ids))
+    print(f"  DA hourly LMPs  pnodes {ids} ...")
+    frames.append(_tidy(gs_lmps(FEED_DA, node_ids, d0, d1, key, "DA"), "DA"))
+    rt_end = min(d1, today_ept() - timedelta(days=1))        # yesterday at the latest
+    print(f"  RT hourly LMPs  pnodes {ids}  through {rt_end} ...")
+    rt = _tidy(gs_lmps(FEED_RT, node_ids, d0, rt_end, key, "RT"), "RT")
+    frames.append(rt)
+    # Verified RT hourly lags by a few days; fill the gap with 5-minute data, averaged to the hour.
+    last_rt = rt["ts"].max().date() if len(rt) else d0 - timedelta(days=1)
+    gap_start = last_rt + timedelta(days=1)
+    if gap_start <= rt_end:
+        print(f"  RT 5-min  pnodes {ids}  {gap_start}..{rt_end} ...")
+        try:
+            rows = gs_lmps(FEED_RT5, node_ids, gap_start, rt_end, key, "RT")
+            frames.append(_tidy(rows, "RT").assign(unverified=True))
+        except requests.HTTPError as e:
+            print(f"    (skipped: {e})")
     df = pd.concat(frames, ignore_index=True)
-    df["unverified"] = df.get("unverified", False)
-    df["unverified"] = df["unverified"].fillna(False).astype(bool)
+    df["unverified"] = df["unverified"].eq(True) if "unverified" in df else False
+    df, dropped = trim_incomplete_rt(df, node_ids)
+    if dropped:
+        QA["rt_trimmed"] = sorted(dropped)
+        print(f"  RT for {', '.join(f'{d:%d %b}' for d in sorted(dropped))} not complete yet; left out (RT ends on the last full day)")
     return df
 
 
@@ -358,6 +441,8 @@ def quality_check(raw: pd.DataFrame, hourly: pd.DataFrame, op_day: date, lookbac
                   plant_id: int, hub_id: int) -> dict:
     """Count what is late, missing, duplicated or DST-shaped in the data behind this brief."""
     notes, warn = [], False
+    if QA.get("rt_trimmed"):
+        notes.append(f"RT for {', '.join(f'{d:%d %b}' for d in QA['rt_trimmed'])} was not complete at download time and is left out")
     first = op_day - timedelta(days=lookback)
     win = raw[(raw["ts"].dt.date >= first) & (raw["ts"].dt.date < op_day)].copy()
     win["date"] = win["ts"].dt.date
@@ -786,8 +871,8 @@ def brief_content(m: dict, text: dict, plant: dict, demo: bool) -> dict:
     footer = (f"How to read this: LMP = energy + congestion + losses. Energy is the same everywhere in PJM, so the gap between the node "
               f"and {HUB_LABEL} is only congestion and losses. Tomorrow's column is the {m['tomorrow_source']}. "
               f"Solar hours HE{SOLAR_HE[0]}–HE{SOLAR_HE[-1]}; on-peak HE8–HE23 weekdays; times EPT. {cov} "
-              f"Source: {m.get('source', 'PJM Data Miner 2')}, public data. Data check: {m['qa']['summary'] if m.get('qa') else 'n/a'}. "
-              f"Generated by pjm_morning_congestion_brief.py on {datetime.now():%d %b %Y %H:%M}.")
+              f"Source: {m.get('source', 'PJM')}, public data. Data check: {m['qa']['summary'] if m.get('qa') else 'n/a'}. "
+              f"Generated by {Path(__file__).name} on {datetime.now():%d %b %Y %H:%M}.")
     return {
         "title": "MORNING CONGESTION BRIEF", "date": f"{m['op_day']:%A %d %B %Y}",
         "subtitle": f"{PLANT_LABEL} vs PJM {HUB_LABEL}  ·  node: {plant_name}",
@@ -890,7 +975,7 @@ def write_pdf(c: dict, chart: Path, path: Path) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     doc = SimpleDocTemplate(str(path), pagesize=letter, leftMargin=0.6 * inch, rightMargin=0.6 * inch,
                             topMargin=0.45 * inch, bottomMargin=0.4 * inch, title=f"Morning Congestion Brief {c['date']}",
-                            author="pjm_morning_congestion_brief.py")
+                            author=Path(__file__).name)
     frame_h = letter[1] - 0.85 * inch
     pages = []
     doc.build([KeepInFrame(width, frame_h, story, mode="shrink")],     # shrink-to-fit: always exactly one page
@@ -1117,9 +1202,9 @@ def main() -> None:
     except InsufficientData as e:
         sys.exit(f"ERROR: not enough history to write a brief: {e}.")
     m["source"] = ("synthetic demo data" if args.demo else
-                   f"bundled sample of PJM Data Miner 2 exports ({FEED_DA}, {FEED_RT})" if args.sample else
-                   f"PJM Data Miner 2 CSV exports ({FEED_DA}, {FEED_RT})" if args.csv_dir else
-                   f"PJM Data Miner 2 API ({FEED_DA}, {FEED_RT}, {FEED_RT5})")
+                   "bundled sample of PJM Data Miner 2 exports (da_hrl_lmps, rt_hrl_lmps)" if args.sample else
+                   "PJM Data Miner 2 CSV exports (da_hrl_lmps, rt_hrl_lmps)" if args.csv_dir else
+                   f"PJM prices via the GridStatus API ({FEED_DA}, {FEED_RT}, {FEED_RT5})")
     if args.morning:
         m["source"] += f", replayed as known at 06:30 EPT on {op_day - timedelta(days=1):%a %d %b %Y}"
     m["qa"], m["model"], m["banners"], m["live"] = qa, model, banners, live
@@ -1172,14 +1257,14 @@ def fetch_with_safeguards(op_day: date, d0: date, banners: list) -> tuple[dict, 
         # Safety net 2: API down, rate-limited or key rejected. Fall back to the newest cached pull.
         cached = sorted(DATA_DIR.glob("lmps_pjm_*.csv"))
         if not cached:
-            sys.exit(f"ERROR: PJM API failed ({e}) and there is no cached data to fall back on.")
+            sys.exit(f"ERROR: GridStatus API failed ({e}) and there is no cached data to fall back on.")
         f = cached[-1]
-        print(f"  WARNING: PJM API failed ({e}). Using cached data {f.name}.")
+        print(f"  WARNING: GridStatus API failed ({e}). Using cached data {f.name}.")
         raw = pd.read_csv(f)
         raw["ts"] = pd.to_datetime(raw["ts"], utc=True).dt.tz_convert("America/New_York")
         raw["unverified"] = raw.get("unverified", False)
         pid = int(PLANT_PNODE_ID) if PLANT_PNODE_ID else int(raw.loc[raw["pnode_id"] != HUB_PNODE_ID, "pnode_id"].iloc[0])
-        banners.append(f"PJM API unavailable ({e}); this brief uses the last saved download, with prices through {raw['ts'].max():%d %b %Y}.")
+        banners.append(f"GridStatus API unavailable ({e}); this brief uses the last saved download, with prices through {raw['ts'].max():%d %b %Y}.")
         return {"pnode_id": pid, "pnode_name": "TERRA 34.5 KV WILKSNSP" if pid == 2156111889 else f"pnode {pid}", "proxy": False}, raw
 
 

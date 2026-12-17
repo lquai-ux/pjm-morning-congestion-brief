@@ -321,3 +321,64 @@ def test_morning_replay_hides_what_0630_could_not_know(tmp_path):
     html = (out / "Morning_Congestion_Brief_2026-12-09.html").read_text()
     assert "Tomorrow (expected)" in html and "Tomorrow (posted)" not in html   # 9 Dec DA exists in the data but is hidden
     assert "RT through 07 Dec 2026" in html                                   # 8 Dec RT hidden at 06:30 on 8 Dec
+
+
+# ---------------------------------------------------------------- GridStatus API layer (fake server, no key or network)
+class _Resp:
+    def __init__(self, status, body):
+        self.status_code, self._body = status, body
+    def json(self):
+        return self._body
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise cb.requests.HTTPError(f"HTTP {self.status_code}")
+
+
+def test_gridstatus_pages_are_followed_and_mapped(monkeypatch):
+    """Two cursor pages come back as one list, in the Data Miner column names the pipeline uses; key sent as x-api-key."""
+    pages = [
+        {"data": [{"interval_start_utc": "2026-12-01T05:00:00+00:00", "location_id": 51288, "location": "WESTERN HUB",
+                   "lmp": 40.0, "energy": 38.0, "congestion": 1.5, "loss": 0.5}],
+         "meta": {"hasNextPage": True, "cursor": "abc"}},
+        {"data": [{"interval_start_utc": "2026-12-01T06:00:00+00:00", "location_id": 51288, "location": "WESTERN HUB",
+                   "lmp": 41.0, "energy": 39.0, "congestion": 1.5, "loss": 0.5}],
+         "meta": {"hasNextPage": False, "cursor": None}},
+    ]
+    seen = []
+    def fake_get(url, params=None, timeout=None, headers=None):
+        seen.append((url, dict(params), headers))
+        return _Resp(200, pages[len(seen) - 1])
+    monkeypatch.setattr(cb.requests, "get", fake_get)
+    monkeypatch.setattr(cb, "MIN_SECONDS_BETWEEN_CALLS", 0)
+    rows = cb.gs_lmps(cb.FEED_DA, [51288], date(2026, 12, 1), date(2026, 12, 1), "test-key", "DA")
+    assert len(rows) == 2 and len(seen) == 2
+    assert seen[0][2]["x-api-key"] == "test-key"
+    assert seen[0][0].endswith(f"/datasets/{cb.FEED_DA}/query")
+    assert seen[1][1]["cursor"] == "abc"                       # second call asks for the next page
+    assert rows[0]["total_lmp_da"] == 40.0 and rows[0]["congestion_price_da"] == 1.5 and rows[0]["pnode_id"] == 51288
+
+
+def test_gridstatus_rejected_key_raises_api_error(monkeypatch):
+    """A 401/403 must raise ApiError, which is what triggers the saved-data fallback."""
+    monkeypatch.setattr(cb.requests, "get", lambda *a, **k: _Resp(401, {}))
+    monkeypatch.setattr(cb, "MIN_SECONDS_BETWEEN_CALLS", 0)
+    with pytest.raises(cb.ApiError):
+        cb.gs_get(cb.FEED_DA, {}, "bad-key")
+
+
+def test_utc_range_covers_25_and_23_hour_days():
+    """Eastern operating days become exact UTC windows, including the clock-change days."""
+    a, b = cb.utc_range(date(2026, 11, 1), date(2026, 11, 1))
+    assert (pd.Timestamp(b) - pd.Timestamp(a)) == pd.Timedelta(hours=25)
+    a, b = cb.utc_range(date(2026, 3, 8), date(2026, 3, 8))
+    assert (pd.Timestamp(b) - pd.Timestamp(a)) == pd.Timedelta(hours=23)
+
+
+def test_incomplete_last_rt_day_is_left_out():
+    """If yesterday's RT is only partly published, RT ends on the last full day instead."""
+    ts = list(pd.date_range("2026-12-14", periods=48, freq="h", tz="America/New_York")) + \
+         list(pd.date_range("2026-12-16", periods=10, freq="h", tz="America/New_York"))
+    df = pd.concat([pd.DataFrame({"ts": ts, "pnode_id": n, "market": "RT"}) for n in (1, 2)], ignore_index=True)
+    out, dropped = cb.trim_incomplete_rt(df, [1, 2])
+    assert dropped == [date(2026, 12, 16)]
+    assert out["ts"].dt.date.max() == date(2026, 12, 15)

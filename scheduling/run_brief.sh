@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs the Morning Congestion Brief for launchd (or by hand) and logs the result.
-# Waits quietly until a real PJM_API_KEY is in .env, so it can be installed before the key arrives.
+# Waits quietly until a real GRIDSTATUS_API_KEY is in .env, so it can be installed before the key arrives.
 # Any extra arguments are passed to pjm_morning_congestion_brief.py (e.g. --demo for a test run).
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,9 +17,9 @@ stamp() { date "+%Y-%m-%d %H:%M:%S"; }
 notify() { /usr/bin/osascript -e "display notification \"$2\" with title \"Congestion Brief\" subtitle \"$1\"" >/dev/null 2>&1; }
 
 if [ $# -eq 0 ]; then
-  KEY="$(grep -E '^PJM_API_KEY=' .env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"'"'"' ')"
-  if [ -z "$KEY" ] || [ "$KEY" = "your_pjm_data_miner_2_subscription_key" ]; then
-    echo "$(stamp)  skipped: no PJM_API_KEY in .env yet" >> "$LOG"
+  KEY="$(grep -E '^GRIDSTATUS_API_KEY=' .env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"'"'"' ')"
+  if [ -z "$KEY" ] || [ "$KEY" = "your_gridstatus_api_key" ]; then
+    echo "$(stamp)  skipped: no GRIDSTATUS_API_KEY in .env yet" >> "$LOG"
     exit 0
   fi
 fi
