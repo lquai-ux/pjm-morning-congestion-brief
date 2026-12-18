@@ -11,7 +11,7 @@ Live prices come from the [GridStatus API](https://www.gridstatus.io), which ser
 
 ---
 
-## Quick start (about 3 minutes, no API key needed)
+## Quick start 
 
 You need Python 3.10 or newer. The repo bundles real PJM data for 6 Oct to 10 Dec 2026, so the first run needs no key.
 
@@ -156,4 +156,4 @@ requirements.txt
 - PJM holidays are not removed from the on-peak block.
 - Verified RT hourly prices lag by a few days. Live runs fill the gap with 5-minute prices averaged to the hour, and say so in the footer.
 - GridStatus plans carry a monthly row quota. One daily run reads a few thousand rows (two nodes, about 37 days, DA and RT).
-- The PDF uses Times New Roman where the machine has it. Otherwise it falls back to the PDF's built-in Times.
+
